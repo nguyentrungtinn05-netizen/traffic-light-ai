@@ -106,8 +106,20 @@ def load_models() -> dict:
 #  CHỌN HÀNH ĐỘNG THEO THUẬT TOÁN
 # ================================================================
 
+def _dqn_state(dqn, raw: np.ndarray, current_phase: int) -> np.ndarray:
+    """Tạo state vector đúng chiều cho DQN (4D hoặc 5D tuỳ model)."""
+    base = raw.astype(float) / MAX_CARS
+    try:
+        expected = dqn.q_net.W[0].shape[0]
+    except Exception:
+        expected = 4
+    if expected >= 5:
+        return np.append(base, float(current_phase))
+    return base
+
+
 def get_action(algo: str, env: TrafficEnv, models: dict,
-               lstm_hist: list) -> int:
+               lstm_hist: list, current_phase: int = 0) -> int:
     """Trả về action (0 hoặc 1) theo thuật toán đã chọn."""
     raw = env.get_state_raw()
 
@@ -133,7 +145,7 @@ def get_action(algo: str, env: TrafficEnv, models: dict,
             return random.randint(0, 1)
         saved = dqn.epsilon
         dqn.epsilon = 0.0
-        a = dqn.select_action(raw.astype(float) / MAX_CARS)
+        a = dqn.select_action(_dqn_state(dqn, raw, current_phase))
         dqn.epsilon = saved
         return a
 
@@ -173,15 +185,17 @@ def run_simulation(algo: str, models: dict,
     env = TrafficEnv(max_cars=MAX_CARS, green_flow=4, arrival_rate=2.0)
     env.reset()
 
-    lstm_hist = [env.get_state_raw().astype(float) / MAX_CARS] * LSTM_SEQ
-    history   = []
-    cum_rew   = 0.0
+    lstm_hist     = [env.get_state_raw().astype(float) / MAX_CARS] * LSTM_SEQ
+    history       = []
+    cum_rew       = 0.0
+    current_phase = 0  # 0=NS xanh, 1=EW xanh
 
     for step in range(n_steps):
         n, s, e, w = env.get_state_raw()
-        action     = get_action(algo, env, models, lstm_hist)
-        _, reward, _ = env.step(action)
-        cum_rew   += reward
+        action        = get_action(algo, env, models, lstm_hist, current_phase)
+        current_phase = action          # phase tiếp theo = action vừa chọn
+        _, reward, _  = env.step(action)
+        cum_rew      += reward
 
         history.append({
             "step":       step + 1,
@@ -199,122 +213,230 @@ def run_simulation(algo: str, models: dict,
 
 
 # ================================================================
-#  VẼ GIAO LỘ
+#  VẼ GIAO LỘ — giống pygame simulation_visual.py
 # ================================================================
 
+# Màu sắc giống hệt C dict trong simulation_visual.py
+_C = {
+    "bg":       (10/255,  12/255,  22/255),
+    "road":     (30/255,  32/255,  50/255),
+    "inter":    (40/255,  42/255,  62/255),
+    "lane":     (70/255,  72/255,  95/255),
+    "stop":     (180/255, 45/255,  45/255),
+    "green":    (0/255,   225/255, 110/255),
+    "red":      (255/255, 25/255,  65/255),
+    "yellow":   (255/255, 210/255, 0/255),
+    "text":     (210/255, 215/255, 240/255),
+    "dim":      (105/255, 110/255, 145/255),
+    "panel":    (16/255,  18/255,  30/255),
+    "border":   (55/255,  58/255,  90/255),
+    "north":    (72/255,  202/255, 255/255),   # cyan
+    "south":    (100/255, 240/255, 170/255),   # green
+    "east":     (255/255, 180/255, 70/255),    # orange
+    "west":     (210/255, 135/255, 255/255),   # purple
+}
+
+# Coordinate system: 0–960 × 0–720 (pixel coords từ pygame, scale xuống ÷96)
+# → 0–10 × 0–7.5 cho matplotlib
+_S   = 96.0      # scale factor
+CX, CY   = 480/_S, 360/_S   # 5.0, 3.75
+ROAD_W   = 90/_S             # 0.9375
+IL, IR   = CX - ROAD_W/2, CX + ROAD_W/2   # 4.53, 5.47
+IT, IB   = CY - ROAD_W/2, CY + ROAD_W/2   # 3.28, 4.22
+_CM      = 65/_S             # 0.677  (margin từ cạnh màn hình)
+# Lane tâm cho từng hướng (xe chạy ở lane nào)
+_LN = {"north": (CX-20/_S), "south": (CX+20/_S),
+       "east":  (CY-20/_S), "west":  (CY+20/_S)}
+# Vạch dừng
+_STOP = {"north": IT - 4/_S, "south": IB + 4/_S,
+         "east":  IR + 4/_S, "west":  IL - 4/_S}
+
+_CAR_W, _CAR_H = 16/_S, 24/_S   # kích thước 1 xe (chiều ngang, chiều cao)
+_CAR_GAP       = 4/_S            # khoảng cách giữa các xe
+
+
+def _hex(rgb: tuple) -> str:
+    return "#{:02x}{:02x}{:02x}".format(
+        int(rgb[0]*255), int(rgb[1]*255), int(rgb[2]*255))
+
+
 def draw_intersection(d: dict) -> plt.Figure:
-    """
-    Vẽ giao lộ 4 hướng, dark-mode.
-    d: dict từ run_simulation (1 bước).
-    """
-    n, s, e, w = d["north"], d["south"], d["east"], d["west"]
-    action     = d["action"]
-    step       = d["step"]
+    """Vẽ giao lộ giống pygame simulation_visual.py."""
+    n_cars, s_cars, e_cars, w_cars = d["north"], d["south"], d["east"], d["west"]
+    action = d["action"]
+    step   = d["step"]
 
-    BG   = "#0f0f1a"
-    ROAD = "#1e1e30"
-    CTR  = "#252535"
-
-    fig, ax = plt.subplots(figsize=(5.5, 5.5))
-    fig.patch.set_facecolor(BG)
-    ax.set_facecolor(BG)
+    fig, ax = plt.subplots(figsize=(6, 4.5))
+    fig.patch.set_facecolor(_hex(_C["bg"]))
+    ax.set_facecolor(_hex(_C["bg"]))
     ax.set_xlim(0, 10)
-    ax.set_ylim(0, 10)
+    ax.set_ylim(0, 7.5)
     ax.set_aspect("equal")
     ax.axis("off")
 
-    # ── Đường ────────────────────────────────────────────────────
-    # Đường ngang (Đông-Tây)
-    ax.add_patch(patches.Rectangle((0, 3.8), 10, 2.4,
-                                   facecolor=ROAD, zorder=1))
-    # Đường dọc (Bắc-Nam)
-    ax.add_patch(patches.Rectangle((3.8, 0), 2.4, 10,
-                                   facecolor=ROAD, zorder=1))
+    # ── 1. Đường ──────────────────────────────────────────────────
+    # Ngang (Đông-Tây)
+    ax.add_patch(patches.Rectangle(
+        (0, IT), 10, ROAD_W, facecolor=_hex(_C["road"]), zorder=1))
+    # Dọc (Bắc-Nam)
+    ax.add_patch(patches.Rectangle(
+        (IL, 0), ROAD_W, 7.5, facecolor=_hex(_C["road"]), zorder=1))
     # Giao lộ trung tâm
-    ax.add_patch(patches.Rectangle((3.8, 3.8), 2.4, 2.4,
-                                   facecolor=CTR, zorder=2))
+    ax.add_patch(patches.Rectangle(
+        (IL, IT), ROAD_W, ROAD_W, facecolor=_hex(_C["inter"]), zorder=2))
 
-    # ── Vạch kẻ đường ────────────────────────────────────────────
-    dash_kw = dict(color="#444455", lw=1.2, zorder=3)
-    for x in np.arange(0.4, 3.5, 0.9):
-        ax.plot([x, x + 0.5], [5, 5], **dash_kw)
-    for x in np.arange(6.2, 9.5, 0.9):
-        ax.plot([x, x + 0.5], [5, 5], **dash_kw)
-    for y in np.arange(0.4, 3.5, 0.9):
-        ax.plot([5, 5], [y, y + 0.5], **dash_kw)
-    for y in np.arange(6.2, 9.5, 0.9):
-        ax.plot([5, 5], [y, y + 0.5], **dash_kw)
+    # ── 2. Vạch đứt giữa đường ────────────────────────────────────
+    lc   = _hex(_C["lane"])
+    D, G = 18/_S, 13/_S
+    x = 0
+    while x < IL:
+        ax.plot([x, min(x+D, IL)], [CY, CY], color=lc, lw=1, zorder=3)
+        x += D + G
+    x = IR
+    while x < 10:
+        ax.plot([x, min(x+D, 10)], [CY, CY], color=lc, lw=1, zorder=3)
+        x += D + G
+    y = 0
+    while y < IT:
+        ax.plot([CX, CX], [y, min(y+D, IT)], color=lc, lw=1, zorder=3)
+        y += D + G
+    y = IB
+    while y < 7.5:
+        ax.plot([CX, CX], [y, min(y+D, 7.5)], color=lc, lw=1, zorder=3)
+        y += D + G
 
-    # ── Đèn giao thông ───────────────────────────────────────────
-    # action=0 → Bắc-Nam xanh; action=1 → Đông-Tây xanh
-    ns_c = "#00e676" if action == 0 else "#ff1744"
-    ew_c = "#00e676" if action == 1 else "#ff1744"
+    # ── 3. Vạch dừng (đỏ) ────────────────────────────────────────
+    sc = _hex(_C["stop"])
+    ax.plot([IL, CX], [_STOP["north"], _STOP["north"]], color=sc, lw=1.5, zorder=4)
+    ax.plot([CX, IR], [_STOP["south"], _STOP["south"]], color=sc, lw=1.5, zorder=4)
+    ax.plot([_STOP["east"], _STOP["east"]], [IT, CY],   color=sc, lw=1.5, zorder=4)
+    ax.plot([_STOP["west"], _STOP["west"]], [CY, IB],   color=sc, lw=1.5, zorder=4)
 
-    # 4 hộp đèn ở 4 góc giao lộ
-    light_specs = [
-        (3.3, 6.2, ns_c),  # góc Bắc-Tây
-        (6.2, 3.3, ns_c),  # góc Nam-Đông
-        (6.2, 6.2, ew_c),  # góc Bắc-Đông
-        (3.3, 3.3, ew_c),  # góc Nam-Tây
-    ]
-    for lx, ly, lc in light_specs:
-        ax.add_patch(patches.FancyBboxPatch(
-            (lx, ly), 0.5, 0.5,
-            boxstyle="round,pad=0.07",
-            facecolor=lc, alpha=0.92, zorder=6,
-            linewidth=0))
-        # Hào quang (glow)
+    # ── 4. Mũi tên hướng di chuyển ────────────────────────────────
+    def _arrow(x, y, dx, dy, color):
+        ax.annotate("", xy=(x+dx, y+dy), xytext=(x-dx, y-dy),
+                    arrowprops=dict(arrowstyle="-|>", color=color,
+                                   lw=1.2, mutation_scale=8),
+                    zorder=5)
+
+    _arrow(_LN["north"], _CM+18/_S,         0, -9/_S, _hex(_C["north"]))
+    _arrow(_LN["south"], 7.5-_CM-18/_S,     0, +9/_S, _hex(_C["south"]))
+    _arrow(10-_CM-18/_S, _LN["east"],  -9/_S, 0,      _hex(_C["east"]))
+    _arrow(_CM+18/_S,    _LN["west"],  +9/_S, 0,      _hex(_C["west"]))
+
+    # ── 5. Đèn giao thông ─────────────────────────────────────────
+    ns_c = _C["green"] if action == 0 else _C["red"]
+    ew_c = _C["green"] if action == 1 else _C["red"]
+    r_light = 6/_S
+
+    for lx, ly, lc_rgb in [
+        (IL - r_light*2.2, IT - r_light*2.2, ns_c),  # NW — Bắc/Nam
+        (IR + r_light*0.4, IB + r_light*0.4, ns_c),  # SE — Bắc/Nam
+        (IR + r_light*0.4, IT - r_light*2.2, ew_c),  # NE — Đông/Tây
+        (IL - r_light*2.2, IB + r_light*0.4, ew_c),  # SW — Đông/Tây
+    ]:
+        # Glow
         ax.add_patch(patches.Circle(
-            (lx + 0.25, ly + 0.25), 0.35,
-            facecolor=lc, alpha=0.18, zorder=5))
+            (lx + r_light, ly + r_light), r_light * 2.2,
+            facecolor=_hex(lc_rgb), alpha=0.18, zorder=5))
+        # Đèn
+        ax.add_patch(patches.Circle(
+            (lx + r_light, ly + r_light), r_light,
+            facecolor=_hex(lc_rgb), alpha=0.95, zorder=6))
 
-    # ── Hàng xe (thanh màu vàng) ──────────────────────────────────
-    CAR_C = "#ffd700"
+    # ── 6. Xe hàng đợi (xe riêng lẻ, màu theo hướng) ─────────────
+    def _draw_cars_v(count: int, lane_x: float, stop_y: float,
+                     going_up: bool, color: tuple) -> None:
+        """Vẽ cột xe xếp hàng dọc (north/south)."""
+        for i in range(min(count, 14)):
+            gap  = i * (_CAR_H + _CAR_GAP)
+            y    = (stop_y + _CAR_GAP + gap) if going_up else (stop_y - _CAR_GAP - gap - _CAR_H)
+            rect = patches.FancyBboxPatch(
+                (lane_x - _CAR_W/2, y), _CAR_W, _CAR_H,
+                boxstyle="round,pad=0.01",
+                facecolor=_hex(color), alpha=0.85,
+                linewidth=0.5, edgecolor=_hex(_C["bg"]), zorder=4)
+            ax.add_patch(rect)
+        if count > 14:
+            mid_y = (stop_y + _CAR_GAP + 6*(_CAR_H+_CAR_GAP)) if going_up \
+                    else (stop_y - _CAR_GAP - 7*(_CAR_H+_CAR_GAP))
+            ax.text(lane_x, mid_y, f"+{count-14}",
+                    fontsize=5, color="white", ha="center", va="center",
+                    fontweight="bold", zorder=7)
 
-    def _vbar(cx: float, base_y: float, count: int, up: bool) -> None:
-        h = (count / MAX_CARS) * 2.8
-        y = base_y if up else base_y - h
-        if h > 0.05:
+    def _draw_cars_h(count: int, lane_y: float, stop_x: float,
+                     going_right: bool, color: tuple) -> None:
+        """Vẽ hàng xe xếp hàng ngang (east/west)."""
+        for i in range(min(count, 14)):
+            gap  = i * (_CAR_W + _CAR_GAP)
+            x    = (stop_x + _CAR_GAP + gap) if going_right else (stop_x - _CAR_GAP - gap - _CAR_W)
+            rect = patches.FancyBboxPatch(
+                (x, lane_y - _CAR_H/2), _CAR_W, _CAR_H,
+                boxstyle="round,pad=0.01",
+                facecolor=_hex(color), alpha=0.85,
+                linewidth=0.5, edgecolor=_hex(_C["bg"]), zorder=4)
+            ax.add_patch(rect)
+        if count > 14:
+            mid_x = (stop_x + _CAR_GAP + 6*(_CAR_W+_CAR_GAP)) if going_right \
+                    else (stop_x - _CAR_GAP - 7*(_CAR_W+_CAR_GAP))
+            ax.text(mid_x, lane_y, f"+{count-14}",
+                    fontsize=5, color="white", ha="center", va="center",
+                    fontweight="bold", zorder=7)
+
+    # North: lane di chuyển xuống (going_up=True = xe chất từ vạch dừng lên trên)
+    _draw_cars_v(n_cars, _LN["north"], _STOP["north"], going_up=True,  color=_C["north"])
+    # South: xe chất từ vạch dừng xuống dưới
+    _draw_cars_v(s_cars, _LN["south"], _STOP["south"], going_up=False, color=_C["south"])
+    # East: xe chất từ vạch dừng sang phải
+    _draw_cars_h(e_cars, _LN["east"],  _STOP["east"],  going_right=True,  color=_C["east"])
+    # West: xe chất từ vạch dừng sang trái
+    _draw_cars_h(w_cars, _LN["west"],  _STOP["west"],  going_right=False, color=_C["west"])
+
+    # ── 7. Số xe + nhãn hướng ─────────────────────────────────────
+    dir_infos = [
+        (CX - ROAD_W*0.25, 7.1,  f"N  {n_cars}xe", _C["north"], "center"),
+        (CX + ROAD_W*0.25, 0.4,  f"S  {s_cars}xe", _C["south"], "center"),
+        (9.6, CY - ROAD_W*0.25,  f"E\n{e_cars}xe", _C["east"],  "right"),
+        (0.4, CY + ROAD_W*0.25,  f"W\n{w_cars}xe", _C["west"],  "left"),
+    ]
+    for tx, ty, lbl_txt, col, ha in dir_infos:
+        ax.text(tx, ty, lbl_txt, fontsize=7, fontweight="bold",
+                color=_hex(col), ha=ha, va="center", zorder=8)
+
+    # ── 8. Panel trung tâm ────────────────────────────────────────
+    phase_lbl = "NS XANH  ↕" if action == 0 else "EW XANH  ↔"
+    phase_col = _hex(_C["green"])
+    ax.add_patch(patches.FancyBboxPatch(
+        (CX - ROAD_W*0.48, CY - 0.18), ROAD_W*0.96, 0.38,
+        boxstyle="round,pad=0.04",
+        facecolor=_hex(_C["panel"]), alpha=0.88,
+        linewidth=0.6, edgecolor=_hex(_C["border"]), zorder=8))
+    ax.text(CX, CY, f"B{step}  {phase_lbl}",
+            fontsize=5.5, color=phase_col, fontweight="bold",
+            ha="center", va="center", zorder=9)
+
+    # ── 9. Thanh progress hàng đợi (giống pygame progress bar) ────
+    # Vẽ bar nhỏ cạnh mỗi nhãn
+    bar_specs = [
+        # (bar_x, bar_y, bar_w, bar_h, is_horiz, count, color)
+        (IL - 0.7, IT, 0.12, ROAD_W,  False, n_cars, _C["north"]),
+        (IR + 0.58, IT, 0.12, ROAD_W, False, s_cars, _C["south"]),
+        (IL, IT - 0.55, ROAD_W, 0.12, True,  e_cars, _C["east"]),
+        (IL, IB + 0.43, ROAD_W, 0.12, True,  w_cars, _C["west"]),
+    ]
+    for bx, by, bw, bh, horiz, cnt, bc in bar_specs:
+        # Background
+        ax.add_patch(patches.Rectangle(
+            (bx, by), bw, bh,
+            facecolor=_hex(_C["panel"]), alpha=0.7, zorder=5, linewidth=0))
+        # Fill
+        pct = min(cnt / MAX_CARS, 1.0)
+        if pct > 0:
+            fw = bw * pct if horiz else bw
+            fh = bh if horiz else bh * pct
             ax.add_patch(patches.Rectangle(
-                (cx - 0.45, y), 0.9, h,
-                facecolor=CAR_C, alpha=0.78, zorder=4, linewidth=0))
-
-    def _hbar(cy: float, base_x: float, count: int, right: bool) -> None:
-        w = (count / MAX_CARS) * 2.8
-        x = base_x if right else base_x - w
-        if w > 0.05:
-            ax.add_patch(patches.Rectangle(
-                (x, cy - 0.45), w, 0.9,
-                facecolor=CAR_C, alpha=0.78, zorder=4, linewidth=0))
-
-    _vbar(4.5, 6.2, n, up=True)      # Bắc
-    _vbar(5.5, 3.8, s, up=False)     # Nam
-    _hbar(5.5, 6.2, e, right=True)   # Đông
-    _hbar(4.5, 3.8, w, right=False)  # Tây
-
-    # ── Số xe ────────────────────────────────────────────────────
-    ts = dict(fontsize=17, fontweight="bold", color="white",
-              ha="center", va="center", zorder=8)
-    ax.text(4.5, 9.1, f"{n}", **ts)
-    ax.text(5.5, 0.9, f"{s}", **ts)
-    ax.text(9.1, 5.5, f"{e}", **ts)
-    ax.text(0.9, 4.5, f"{w}", **ts)
-
-    # ── Nhãn hướng ───────────────────────────────────────────────
-    dl = dict(fontsize=9, color="#7788aa",
-              ha="center", va="center", zorder=8)
-    ax.text(4.5, 8.4,  "BẮC ↓", **dl)
-    ax.text(5.5, 1.55, "↑ NAM", **dl)
-    ax.text(8.5, 5.5,  "ĐÔNG ←", **dl)
-    ax.text(1.5, 4.5,  "→ TÂY", **dl)
-
-    # ── Nhãn trung tâm ───────────────────────────────────────────
-    lbl = "🟢 Bắc–Nam" if action == 0 else "🟢 Đông–Tây"
-    ax.text(5, 5, f"Bước {step}\n{lbl}",
-            fontsize=8.5, color="white",
-            ha="center", va="center", zorder=9,
-            bbox=dict(boxstyle="round,pad=0.35",
-                      facecolor="#000015", alpha=0.80))
+                (bx, by), fw, fh,
+                facecolor=_hex(bc), alpha=0.75, zorder=6, linewidth=0))
 
     plt.tight_layout(pad=0.1)
     return fig
