@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.pyo
+.env
+*.log
+docs/plots_b64.json
+docs/gen_report.py
